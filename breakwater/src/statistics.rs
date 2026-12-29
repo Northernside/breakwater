@@ -2,8 +2,12 @@ use std::{
     cmp::max,
     collections::{HashMap, hash_map::Entry},
     fs::File,
-    io,
+    io::{self, BufWriter},
     net::IpAddr,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -12,9 +16,10 @@ use serde::{Deserialize, Serialize};
 use simple_moving_average::{SMA, SingleSumSMA};
 use tokio::{
     sync::{broadcast, mpsc},
+    task::JoinHandle,
     time::interval,
 };
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::cli_args::StatisticsSaveFileCliArgs;
 
@@ -36,12 +41,49 @@ pub enum StatisticsEvent {
     ConnectionDenied {
         ip: IpAddr,
     },
-    BytesRead {
-        ip: IpAddr,
-        bytes: u64,
-    },
     #[cfg(feature = "vnc")]
     VncFrameRendered,
+}
+
+#[derive(Clone, Default)]
+pub struct IpByteCounters {
+    counters: Arc<RwLock<HashMap<IpAddr, Arc<AtomicU64>>>>,
+}
+
+impl IpByteCounters {
+    pub fn counter_for_ip(&self, ip: IpAddr) -> Arc<AtomicU64> {
+        if let Some(counter) = self.counters.read().unwrap().get(&ip) {
+            return Arc::clone(counter);
+        }
+
+        let mut counters = self.counters.write().unwrap();
+        Arc::clone(
+            counters
+                .entry(ip)
+                .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+        )
+    }
+
+    fn drain_into(&self, bytes_for_ip: &mut HashMap<IpAddr, u64>) {
+        let mut has_inactive = false;
+        {
+            let counters = self.counters.read().unwrap();
+            for (&ip, counter) in counters.iter() {
+                let delta = counter.swap(0, Ordering::Relaxed);
+                if delta > 0 {
+                    *bytes_for_ip.entry(ip).or_insert(0) += delta;
+                } else if Arc::strong_count(counter) == 1 {
+                    has_inactive = true;
+                }
+            }
+        }
+
+        if has_inactive {
+            self.counters.write().unwrap().retain(|_, counter| {
+                Arc::strong_count(counter) > 1 || counter.load(Ordering::Relaxed) > 0
+            });
+        }
+    }
 }
 
 pub enum StatisticsSaveMode {
@@ -85,7 +127,8 @@ pub struct StatisticsInformationEvent {
 
 #[expect(clippy::struct_field_names)]
 pub struct Statistics {
-    statistics_rx: mpsc::Receiver<StatisticsEvent>,
+    statistics_rx: mpsc::UnboundedReceiver<StatisticsEvent>,
+    byte_counters: IpByteCounters,
     statistics_information_tx: broadcast::Sender<StatisticsInformationEvent>,
     statistic_events: u64,
 
@@ -104,11 +147,10 @@ pub struct Statistics {
 
 impl StatisticsInformationEvent {
     fn save_to_file(&self, file_name: &str) -> eyre::Result<()> {
-        // TODO Check if we can use tokio's File here. This needs some integration with serde_json though
-        // This operation is also called very infrequently
         let file = File::create(file_name)
             .with_context(|| format!("failed to create statistics save file at {file_name}"))?;
-        serde_json::to_writer(file, &self)
+        let writer = BufWriter::new(file);
+        serde_json::to_writer(writer, &self)
             .with_context(|| format!("failed to write statistics to file at {file_name}"))?;
 
         Ok(())
@@ -144,7 +186,8 @@ impl StatisticsInformationEvent {
 
 impl Statistics {
     pub fn new(
-        statistics_rx: mpsc::Receiver<StatisticsEvent>,
+        statistics_rx: mpsc::UnboundedReceiver<StatisticsEvent>,
+        byte_counters: IpByteCounters,
         statistics_information_tx: broadcast::Sender<StatisticsInformationEvent>,
         statistics_save_mode: StatisticsSaveMode,
     ) -> eyre::Result<Self> {
@@ -157,6 +200,7 @@ impl Statistics {
 
         Ok(Statistics {
             statistics_rx,
+            byte_counters,
             statistics_information_tx,
             statistic_events: save_point.statistic_events,
             frame: save_point.frame,
@@ -182,13 +226,14 @@ impl Statistics {
                 interval: interval_duration,
             } => (interval(*interval_duration), Some(save_file.clone())),
         };
+        let mut save_task: Option<JoinHandle<eyre::Result<()>>> = None;
 
         // We don't want to save the stats immediately, so we need to tick once.
         stats_save.tick().await;
 
         loop {
             tokio::select! {
-                // Cancellation safety: mpsc::Receiver::recv is cancellation safe
+                // Cancellation safety: mpsc::UnboundedReceiver::recv is cancellation safe
                 maybe_event = self.statistics_rx.recv() => {
                     let Some(event) = maybe_event else {
                         // `self.statistics_rx` is closed, program is terminating
@@ -212,7 +257,21 @@ impl Statistics {
                 // and another branch completes first, then no tick has been consumed.
                 _ = stats_save.tick() => {
                     if let Some(save_file) = &save_file {
-                        statistics_information_event.save_to_file(save_file)?;
+                        if let Some(task) = save_task.take() {
+                            if task.is_finished() {
+                                task.await.context("statistics save task panicked")??;
+                            } else {
+                                warn!("previous statistics save still in progress, skipping tick");
+                                save_task = Some(task);
+                                continue;
+                            }
+                        }
+
+                        let snapshot = statistics_information_event.clone();
+                        let path = save_file.clone();
+                        save_task = Some(tokio::task::spawn_blocking(move || {
+                            snapshot.save_to_file(&path)
+                        }));
                     }
                 },
             };
@@ -237,9 +296,6 @@ impl Statistics {
             StatisticsEvent::ConnectionDenied { ip } => {
                 *self.denied_connections_for_ip.entry(*ip).or_insert(0) += 1;
             }
-            StatisticsEvent::BytesRead { ip, bytes } => {
-                *self.bytes_for_ip.entry(*ip).or_insert(0) += bytes;
-            }
             #[cfg(feature = "vnc")]
             StatisticsEvent::VncFrameRendered => self.frame += 1,
         }
@@ -250,6 +306,8 @@ impl Statistics {
         prev: &StatisticsInformationEvent,
         elapsed: Duration,
     ) -> StatisticsInformationEvent {
+        self.byte_counters.drain_into(&mut self.bytes_for_ip);
+
         let elapsed_ms = max(1, elapsed.as_millis()) as u64;
         let frame = self.frame;
         let connections = self.connections_for_ip.values().sum();
@@ -300,5 +358,37 @@ impl Statistics {
                 .collect(),
             statistic_events,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    #[test]
+    fn test_ip_byte_counters_drain_and_prune() {
+        let counters = IpByteCounters::default();
+        let ip_a = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let ip_b = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+
+        let c_a1 = counters.counter_for_ip(ip_a);
+        let c_a2 = counters.counter_for_ip(ip_a);
+        let c_b = counters.counter_for_ip(ip_b);
+
+        c_a1.fetch_add(100, Ordering::Relaxed);
+        c_a2.fetch_add(250, Ordering::Relaxed);
+        c_b.fetch_add(42, Ordering::Relaxed);
+
+        let mut totals = HashMap::new();
+        counters.drain_into(&mut totals);
+        assert_eq!(totals.get(&ip_a), Some(&350));
+        assert_eq!(totals.get(&ip_b), Some(&42));
+
+        drop(c_b);
+        counters.drain_into(&mut totals);
+        assert_eq!(counters.counters.read().unwrap().len(), 1);
+        assert!(counters.counters.read().unwrap().contains_key(&ip_a));
     }
 }

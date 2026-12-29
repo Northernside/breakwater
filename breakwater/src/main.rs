@@ -9,7 +9,7 @@ use breakwater::{
     cli_args::CliArgs,
     server::Server,
     sinks::start_sinks,
-    statistics::{Statistics, StatisticsEvent, StatisticsInformationEvent},
+    statistics::{IpByteCounters, Statistics, StatisticsEvent, StatisticsInformationEvent},
 };
 
 #[tokio::main]
@@ -41,14 +41,14 @@ async fn main() -> eyre::Result<()> {
             .context("failed to create shared memory framebuffer")?,
     );
 
-    // If we make the channel to big, stats will start to lag behind
-    // TODO: Check performance impact in real-world scenario. Maybe the statistics thread blocks the other threads
-    let (statistics_tx, statistics_rx) = mpsc::channel::<StatisticsEvent>(100);
+    let (statistics_tx, statistics_rx) = mpsc::unbounded_channel::<StatisticsEvent>();
+    let byte_counters = IpByteCounters::default();
     let (statistics_information_tx, statistics_information_rx) =
         broadcast::channel::<StatisticsInformationEvent>(2);
 
     let mut statistics = Statistics::new(
         statistics_rx,
+        byte_counters.clone(),
         statistics_information_tx,
         args.statistics_save_file.into(),
     )?;
@@ -57,6 +57,7 @@ async fn main() -> eyre::Result<()> {
         &args.network_listener.listen_addresses,
         fb.clone(),
         statistics_tx.clone(),
+        byte_counters,
         args.network_listener.network_buffer_size,
         args.network_listener.connections_per_ip,
         args.parser,

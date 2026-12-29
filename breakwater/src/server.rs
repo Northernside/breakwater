@@ -3,8 +3,7 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     fmt::{Debug, Display},
     net::IpAddr,
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, atomic::Ordering},
 };
 
 use breakwater_parser::{
@@ -18,25 +17,22 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, ToSocketAddrs},
     sync::mpsc,
-    time::Instant,
 };
 use tokio_stream::wrappers::TcpListenerStream;
 use tracing::instrument;
 
 use crate::{
     connection_buffer::ConnectionBuffer,
-    statistics::{STATISTICS_SEND_ERR, StatisticsEvent},
+    statistics::{IpByteCounters, STATISTICS_SEND_ERR, StatisticsEvent},
 };
 
 const CONNECTION_DENIED_TEXT: &[u8] = b"Connection denied as connection limit is reached";
 
-// Every client connection spawns a new thread, so we need to limit the number of stat events we send
-const STATISTICS_REPORT_INTERVAL: Duration = Duration::from_millis(250);
-
 pub struct Server<FB: FrameBuffer> {
     incoming_connections: SelectAll<TcpListenerStream>,
     fb: Arc<FB>,
-    statistics_tx: mpsc::Sender<StatisticsEvent>,
+    statistics_tx: mpsc::UnboundedSender<StatisticsEvent>,
+    byte_counters: IpByteCounters,
     network_buffer_size: usize,
     connections_per_ip: HashMap<IpAddr, u64>,
     max_connections_per_ip: Option<u64>,
@@ -44,11 +40,12 @@ pub struct Server<FB: FrameBuffer> {
 }
 
 impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
-    #[instrument(skip(fb, statistics_tx), err)]
+    #[instrument(skip(fb, statistics_tx, byte_counters), err)]
     pub async fn new(
         listen_addresses: &[impl ToSocketAddrs + Debug + Display],
         fb: Arc<FB>,
-        statistics_tx: mpsc::Sender<StatisticsEvent>,
+        statistics_tx: mpsc::UnboundedSender<StatisticsEvent>,
+        byte_counters: IpByteCounters,
         network_buffer_size: usize,
         max_connections_per_ip: Option<u64>,
         parser: ParserImplementation,
@@ -72,6 +69,7 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
             incoming_connections,
             fb,
             statistics_tx,
+            byte_counters,
             network_buffer_size,
             connections_per_ip: HashMap::new(),
             max_connections_per_ip,
@@ -126,7 +124,6 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
                 } else {
                     self.statistics_tx
                         .send(StatisticsEvent::ConnectionDenied { ip })
-                        .await
                         .context(STATISTICS_SEND_ERR)?;
 
                     // Only best effort, it's ok if this message get's missed
@@ -139,6 +136,7 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
 
             let fb = Arc::clone(&self.fb);
             let statistics_tx = self.statistics_tx.clone();
+            let byte_counters = self.byte_counters.clone();
             let network_buffer_size = self.network_buffer_size;
             let connection_dropped_tx = connection_dropped_tx.clone();
             // Every parser gets its own task type, so its connection loop is compiled on its own,
@@ -150,6 +148,7 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
                     ip,
                     OriginalParser::new(fb),
                     statistics_tx,
+                    byte_counters,
                     network_buffer_size,
                     connection_dropped_tx,
                 ),
@@ -158,6 +157,7 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
                     ip,
                     RefactoredParser::new(fb),
                     statistics_tx,
+                    byte_counters,
                     network_buffer_size,
                     connection_dropped_tx,
                 ),
@@ -166,6 +166,7 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
                     ip,
                     SimdParser::new(fb),
                     statistics_tx,
+                    byte_counters,
                     network_buffer_size,
                     connection_dropped_tx,
                 ),
@@ -180,7 +181,8 @@ fn spawn_connection(
     stream: TcpStream,
     ip: IpAddr,
     parser: impl Parser + Send + 'static,
-    statistics_tx: mpsc::Sender<StatisticsEvent>,
+    statistics_tx: mpsc::UnboundedSender<StatisticsEvent>,
+    byte_counters: IpByteCounters,
     network_buffer_size: usize,
     connection_dropped_tx: Option<mpsc::UnboundedSender<IpAddr>>,
 ) {
@@ -190,6 +192,7 @@ fn spawn_connection(
             ip,
             parser,
             statistics_tx,
+            byte_counters,
             network_buffer_size,
             connection_dropped_tx,
         )
@@ -201,14 +204,15 @@ fn spawn_connection(
 }
 
 #[instrument(
-    skip(stream, parser, statistics_tx, connection_dropped_tx),
+    skip(stream, parser, statistics_tx, byte_counters, connection_dropped_tx),
     err(level = "debug")
 )]
 pub async fn handle_connection(
     mut stream: impl AsyncReadExt + AsyncWriteExt + Send + Unpin,
     ip: IpAddr,
     mut parser: impl Parser,
-    statistics_tx: mpsc::Sender<StatisticsEvent>,
+    statistics_tx: mpsc::UnboundedSender<StatisticsEvent>,
+    byte_counters: IpByteCounters,
     network_buffer_size: usize,
     connection_dropped_tx: Option<mpsc::UnboundedSender<IpAddr>>,
 ) -> eyre::Result<()> {
@@ -216,8 +220,9 @@ pub async fn handle_connection(
 
     statistics_tx
         .send(StatisticsEvent::ConnectionCreated { ip })
-        .await
         .context(STATISTICS_SEND_ERR)?;
+
+    let ip_bytes = byte_counters.counter_for_ip(ip);
 
     let mut recv_buf = ConnectionBuffer::new(network_buffer_size)
         .context("failed to allocate network connection buffer")?;
@@ -229,31 +234,14 @@ pub async fn handle_connection(
 
     let parser_lookahead = parser.parser_lookahead();
 
-    // If we send e.g. an StatisticsEvent::BytesRead for every time we read something from the socket the statistics thread would go crazy.
-    // Instead we bulk the statistics and send them pre-aggregated.
-    let mut last_statistics = Instant::now();
-    let mut statistics_bytes_read: u64 = 0;
-
     // Fill the buffer up with new data from the socket
     // If there are any bytes left over from the previous loop iteration leave them as is and put the new data behind
     while let Ok(bytes_read) = stream
         .read(&mut buffer[leftover_bytes_in_buffer..network_buffer_size - parser_lookahead])
         .await
     {
-        statistics_bytes_read += bytes_read as u64;
-        if last_statistics.elapsed() > STATISTICS_REPORT_INTERVAL {
-            statistics_tx
-                // We use a blocking call here as we want to process the stats.
-                // Otherwise the stats will lag behind resulting in weird spikes in bytes/s statistics.
-                // As the statistics calculation should be trivial let's wait for it
-                .send(StatisticsEvent::BytesRead {
-                    ip,
-                    bytes: statistics_bytes_read,
-                })
-                .await
-                .context(STATISTICS_SEND_ERR)?;
-            last_statistics = Instant::now();
-            statistics_bytes_read = 0;
+        if bytes_read > 0 {
+            ip_bytes.fetch_add(bytes_read as u64, Ordering::Relaxed);
         }
 
         let data_end = leftover_bytes_in_buffer + bytes_read;
@@ -314,7 +302,6 @@ pub async fn handle_connection(
 
     statistics_tx
         .send(StatisticsEvent::ConnectionClosed { ip })
-        .await
         .context(STATISTICS_SEND_ERR)?;
 
     if let Some(tx) = connection_dropped_tx {

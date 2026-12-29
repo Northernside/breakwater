@@ -64,7 +64,7 @@ unsafe impl<FB: FrameBuffer + PixelColorBytes> Send for VncSink<'_, FB> {}
 
 pub struct VncSink<'a, FB: FrameBuffer + PixelColorBytes> {
     fb: Arc<FB>,
-    statistics_tx: mpsc::Sender<StatisticsEvent>,
+    statistics_tx: mpsc::UnboundedSender<StatisticsEvent>,
     statistics_information_rx: broadcast::Receiver<StatisticsInformationEvent>,
     terminate_signal_rx: broadcast::Receiver<()>,
 
@@ -83,7 +83,7 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> VncSink<'_, FB> {
             font,
         }: &VncSinkCliArgs,
         fps: u32,
-        statistics_tx: mpsc::Sender<StatisticsEvent>,
+        statistics_tx: mpsc::UnboundedSender<StatisticsEvent>,
         statistics_information_rx: broadcast::Receiver<StatisticsInformationEvent>,
         terminate_signal_rx: broadcast::Receiver<()>,
     ) -> eyre::Result<Self> {
@@ -193,7 +193,6 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> DisplaySink<FB> for VncSin
             );
             self.statistics_tx
                 .send(StatisticsEvent::VncFrameRendered)
-                .await
                 .context(STATISTICS_SEND_ERR)?;
 
             if !self.statistics_information_rx.is_empty() {

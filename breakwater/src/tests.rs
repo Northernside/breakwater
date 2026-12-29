@@ -14,7 +14,9 @@ use rstest::{fixture, rstest};
 use tokio::sync::mpsc;
 
 use crate::{
-    cli_args::DEFAULT_NETWORK_BUFFER_SIZE, server::handle_connection, statistics::StatisticsEvent,
+    cli_args::DEFAULT_NETWORK_BUFFER_SIZE,
+    server::handle_connection,
+    statistics::{IpByteCounters, StatisticsEvent},
     test_helpers::mock_tcp_stream::MockTcpStream,
 };
 
@@ -34,10 +36,10 @@ fn fb() -> Arc<SharedMemoryFrameBuffer> {
 
 #[fixture]
 fn statistics_channel() -> (
-    mpsc::Sender<StatisticsEvent>,
-    mpsc::Receiver<StatisticsEvent>,
+    mpsc::UnboundedSender<StatisticsEvent>,
+    mpsc::UnboundedReceiver<StatisticsEvent>,
 ) {
-    mpsc::channel(10000)
+    mpsc::unbounded_channel()
 }
 
 #[rstest]
@@ -135,8 +137,8 @@ async fn test_safe<FB: OriginalParserFrameBuffer>(
     parser: ParserImplementation,
     fb: Arc<FB>,
     statistics_channel: (
-        mpsc::Sender<StatisticsEvent>,
-        mpsc::Receiver<StatisticsEvent>,
+        mpsc::UnboundedSender<StatisticsEvent>,
+        mpsc::UnboundedReceiver<StatisticsEvent>,
     ),
 ) {
     let mut stream = MockTcpStream::from_string(input);
@@ -176,8 +178,8 @@ async fn test_drawing_rect<FB: OriginalParserFrameBuffer>(
     parser: ParserImplementation,
     fb: Arc<FB>,
     statistics_channel: (
-        mpsc::Sender<StatisticsEvent>,
-        mpsc::Receiver<StatisticsEvent>,
+        mpsc::UnboundedSender<StatisticsEvent>,
+        mpsc::UnboundedReceiver<StatisticsEvent>,
     ),
 ) {
     let mut color: u32 = 0;
@@ -277,8 +279,8 @@ async fn test_binary_set_pixel<FB: OriginalParserFrameBuffer>(
     parser: ParserImplementation,
     fb: Arc<FB>,
     statistics_channel: (
-        mpsc::Sender<StatisticsEvent>,
-        mpsc::Receiver<StatisticsEvent>,
+        mpsc::UnboundedSender<StatisticsEvent>,
+        mpsc::UnboundedReceiver<StatisticsEvent>,
     ),
 ) {
     let mut stream = MockTcpStream::from_string(input);
@@ -480,8 +482,9 @@ async fn run_connection<FB: OriginalParserFrameBuffer>(
     parser: ParserImplementation,
     stream: &mut MockTcpStream,
     fb: Arc<FB>,
-    statistics_tx: mpsc::Sender<StatisticsEvent>,
+    statistics_tx: mpsc::UnboundedSender<StatisticsEvent>,
 ) {
+    let byte_counters = IpByteCounters::default();
     match parser {
         ParserImplementation::Original => {
             handle_connection(
@@ -489,6 +492,7 @@ async fn run_connection<FB: OriginalParserFrameBuffer>(
                 ip(),
                 OriginalParser::new(fb),
                 statistics_tx,
+                byte_counters,
                 DEFAULT_NETWORK_BUFFER_SIZE,
                 None,
             )
@@ -500,6 +504,7 @@ async fn run_connection<FB: OriginalParserFrameBuffer>(
                 ip(),
                 RefactoredParser::new(fb),
                 statistics_tx,
+                byte_counters,
                 DEFAULT_NETWORK_BUFFER_SIZE,
                 None,
             )
@@ -511,6 +516,7 @@ async fn run_connection<FB: OriginalParserFrameBuffer>(
                 ip(),
                 SimdParser::new(fb),
                 statistics_tx,
+                byte_counters,
                 DEFAULT_NETWORK_BUFFER_SIZE,
                 None,
             )

@@ -62,7 +62,7 @@ pub async fn start_sinks<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'stat
     fb: Arc<FB>,
     advertised_endpoints: &[String],
     fps: u32,
-    statistics_tx: mpsc::Sender<StatisticsEvent>,
+    statistics_tx: mpsc::UnboundedSender<StatisticsEvent>,
     statistics_information_rx: broadcast::Receiver<StatisticsInformationEvent>,
 ) -> eyre::Result<(Vec<JoinHandle<eyre::Result<()>>>, bool)> {
     let enabled_sinks = &cli_args.enabled_sinks;
@@ -144,7 +144,7 @@ fn create_sinks<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'static>(
     fb: &Arc<FB>,
     advertised_endpoints: &[String],
     fps: u32,
-    statistics_tx: &mpsc::Sender<StatisticsEvent>,
+    statistics_tx: &mpsc::UnboundedSender<StatisticsEvent>,
     statistics_information_rx: &broadcast::Receiver<StatisticsInformationEvent>,
     terminate_signal_rx: &broadcast::Receiver<()>,
 ) -> eyre::Result<(BoxedSinks<FB>, bool)> {
