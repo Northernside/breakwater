@@ -1,10 +1,13 @@
 use std::{
     cmp::min,
-    io::{Read, Write},
+    future::Future,
+    io::{self, Read, Write},
     task::Poll,
 };
 
 use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::server::ConnectionStream;
 
 #[derive(Debug, Default)]
 pub struct MockTcpStream {
@@ -88,5 +91,15 @@ impl AsyncWrite for MockTcpStream {
         _cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
         Poll::Ready(Ok(()))
+    }
+}
+
+impl ConnectionStream for MockTcpStream {
+    fn wait_readable(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn try_read_buf(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read(buf)
     }
 }

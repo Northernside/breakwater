@@ -2,6 +2,8 @@ use std::{
     cmp::min,
     collections::{HashMap, hash_map::Entry},
     fmt::{Debug, Display},
+    future::Future,
+    io,
     net::IpAddr,
     sync::Arc,
     time::Duration,
@@ -13,9 +15,8 @@ use breakwater_parser::{
 };
 use color_eyre::eyre::{self, Context};
 use futures::{StreamExt, stream::SelectAll};
-use memadvise::Advice;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     net::{TcpListener, TcpStream, ToSocketAddrs},
     sync::mpsc,
     time::Instant,
@@ -27,6 +28,31 @@ use crate::{
     connection_buffer::ConnectionBuffer,
     statistics::{STATISTICS_SEND_ERR, StatisticsEvent},
 };
+
+pub trait ConnectionStream: AsyncWriteExt + Send + Unpin {
+    fn wait_readable(&mut self) -> impl Future<Output = io::Result<()>> + Send;
+    fn try_read_buf(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+}
+
+impl ConnectionStream for TcpStream {
+    fn wait_readable(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+        self.readable()
+    }
+
+    fn try_read_buf(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.try_read(buf)
+    }
+}
+
+impl<T: ConnectionStream + ?Sized> ConnectionStream for &mut T {
+    fn wait_readable(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+        (**self).wait_readable()
+    }
+
+    fn try_read_buf(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (**self).try_read_buf(buf)
+    }
+}
 
 const CONNECTION_DENIED_TEXT: &[u8] = b"Connection denied as connection limit is reached";
 
@@ -205,13 +231,20 @@ fn spawn_connection(
     err(level = "debug")
 )]
 pub async fn handle_connection(
-    mut stream: impl AsyncReadExt + AsyncWriteExt + Send + Unpin,
+    mut stream: impl ConnectionStream,
     ip: IpAddr,
     mut parser: impl Parser,
     statistics_tx: mpsc::Sender<StatisticsEvent>,
     network_buffer_size: usize,
     connection_dropped_tx: Option<mpsc::UnboundedSender<IpAddr>>,
 ) -> eyre::Result<()> {
+    enum ReadResult {
+        WouldBlock,
+        Eof,
+        Error,
+        Read(usize),
+    }
+
     tracing::debug!("handling new connection");
 
     statistics_tx
@@ -219,95 +252,98 @@ pub async fn handle_connection(
         .await
         .context(STATISTICS_SEND_ERR)?;
 
-    let mut recv_buf = ConnectionBuffer::new(network_buffer_size)
-        .context("failed to allocate network connection buffer")?;
-    let buffer = recv_buf.as_slice_mut();
     let mut response_buf = Vec::new();
 
-    // Number bytes left over **on the first bytes of the buffer** from the previous loop iteration
-    let mut leftover_bytes_in_buffer = 0;
-
     let parser_lookahead = parser.parser_lookahead();
+    let mut leftover_buf = vec![0u8; parser_lookahead];
+    let mut leftover_bytes_in_buffer = 0;
 
     // If we send e.g. an StatisticsEvent::BytesRead for every time we read something from the socket the statistics thread would go crazy.
     // Instead we bulk the statistics and send them pre-aggregated.
     let mut last_statistics = Instant::now();
     let mut statistics_bytes_read: u64 = 0;
 
-    // Fill the buffer up with new data from the socket
-    // If there are any bytes left over from the previous loop iteration leave them as is and put the new data behind
-    while let Ok(bytes_read) = stream
-        .read(&mut buffer[leftover_bytes_in_buffer..network_buffer_size - parser_lookahead])
-        .await
-    {
-        statistics_bytes_read += bytes_read as u64;
-        if last_statistics.elapsed() > STATISTICS_REPORT_INTERVAL {
-            statistics_tx
-                // We use a blocking call here as we want to process the stats.
-                // Otherwise the stats will lag behind resulting in weird spikes in bytes/s statistics.
-                // As the statistics calculation should be trivial let's wait for it
-                .send(StatisticsEvent::BytesRead {
-                    ip,
-                    bytes: statistics_bytes_read,
-                })
-                .await
-                .context(STATISTICS_SEND_ERR)?;
-            last_statistics = Instant::now();
-            statistics_bytes_read = 0;
-        }
-
-        let data_end = leftover_bytes_in_buffer + bytes_read;
-        if bytes_read == 0 {
-            if leftover_bytes_in_buffer == 0 {
-                // We read no data and the previous loop did consume all data
-                // Nothing to do here, closing connection
-                break;
+    while stream.wait_readable().await.is_ok() {
+        let read_result = ConnectionBuffer::with_thread_local(network_buffer_size, |buffer| {
+            if leftover_bytes_in_buffer > 0 {
+                buffer[..leftover_bytes_in_buffer]
+                    .copy_from_slice(&leftover_buf[..leftover_bytes_in_buffer]);
             }
 
-            // No new data from socket, read to the end and everything should be fine
-            leftover_bytes_in_buffer = 0;
-        } else {
-            // We have read some data, process it
+            let bytes_read = match stream.try_read_buf(
+                &mut buffer[leftover_bytes_in_buffer..network_buffer_size - parser_lookahead],
+            ) {
+                Ok(bytes_read) => bytes_read,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    return ReadResult::WouldBlock;
+                }
+                Err(_) => return ReadResult::Error,
+            };
+
+            let data_end = leftover_bytes_in_buffer + bytes_read;
+            if bytes_read == 0 {
+                if leftover_bytes_in_buffer == 0 {
+                    // We read no data and the previous loop did consume all data
+                    // Nothing to do here, closing connection
+                    return ReadResult::Eof;
+                }
+
+                // No new data from socket, read to the end and everything should be fine
+                leftover_bytes_in_buffer = 0;
+                return ReadResult::Read(0);
+            }
 
             // We need to zero the PARSER_LOOKAHEAD bytes, so the parser does not detect any command left over from a previous loop iteration
-            for i in &mut buffer[data_end..data_end + parser_lookahead] {
-                *i = 0;
-            }
+            buffer[data_end..data_end + parser_lookahead].fill(0);
 
             let last_byte_parsed =
                 parser.parse(&buffer[..data_end + parser_lookahead], &mut response_buf);
 
-            if !response_buf.is_empty() {
-                stream
-                    .write_all(&response_buf)
-                    .await
-                    .context(STATISTICS_SEND_ERR)?;
-                response_buf.clear();
-            }
-
             // IMPORTANT: We have to subtract 1 here, as e.g. we have "PX 0 0\n" data_end is 7 and parser_state.last_byte_parsed is 6.
             // This happens, because last_byte_parsed is an index starting at 0, so index 6 is from an array of length 7
             leftover_bytes_in_buffer = data_end.saturating_sub(last_byte_parsed).saturating_sub(1);
-
-            // dbg!(
-            //     buffer.len(),
-            //     last_byte_parsed,
-            //     leftover_bytes_in_buffer,
-            //     &buffer[..25],
-            //     &buffer[last_byte_parsed.saturating_sub(5)..last_byte_parsed],
-            //     &buffer[buffer.len().saturating_sub(5)..]
-            // );
 
             // There is no need to leave anything longer than a command can take
             // This prevents malicious clients from sending gibberish and the buffer not getting drained
             leftover_bytes_in_buffer = min(leftover_bytes_in_buffer, parser_lookahead);
 
             if leftover_bytes_in_buffer > 0 {
-                // We need to move the leftover bytes to the beginning of the buffer so that the next loop iteration con work on them
-                buffer.copy_within(
-                    last_byte_parsed + 1..last_byte_parsed + 1 + leftover_bytes_in_buffer,
-                    0,
+                leftover_buf[..leftover_bytes_in_buffer].copy_from_slice(
+                    &buffer[last_byte_parsed + 1..last_byte_parsed + 1 + leftover_bytes_in_buffer],
                 );
+            }
+
+            ReadResult::Read(bytes_read)
+        })
+        .context("failed to allocate network connection buffer")?;
+
+        match read_result {
+            ReadResult::WouldBlock => {}
+            ReadResult::Eof | ReadResult::Error => break,
+            ReadResult::Read(bytes_read) => {
+                statistics_bytes_read += bytes_read as u64;
+                if last_statistics.elapsed() > STATISTICS_REPORT_INTERVAL {
+                    statistics_tx
+                        // We use a blocking call here as we want to process the stats.
+                        // Otherwise the stats will lag behind resulting in weird spikes in bytes/s statistics.
+                        // As the statistics calculation should be trivial let's wait for it
+                        .send(StatisticsEvent::BytesRead {
+                            ip,
+                            bytes: statistics_bytes_read,
+                        })
+                        .await
+                        .context(STATISTICS_SEND_ERR)?;
+                    last_statistics = Instant::now();
+                    statistics_bytes_read = 0;
+                }
+
+                if !response_buf.is_empty() {
+                    stream
+                        .write_all(&response_buf)
+                        .await
+                        .context(STATISTICS_SEND_ERR)?;
+                    response_buf.clear();
+                }
             }
         }
     }
@@ -321,8 +357,6 @@ pub async fn handle_connection(
         // Will fail if the server thread ends before the client thread
         let _ = tx.send(ip);
     }
-
-    let _ = memadvise::advise(buffer.as_ptr() as _, buffer.len(), Advice::DontNeed);
 
     Ok(())
 }

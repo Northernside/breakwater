@@ -1,7 +1,14 @@
-use std::alloc::{self, LayoutError};
+use std::{
+    alloc::{self, LayoutError},
+    cell::RefCell,
+};
 
 use memadvise::{Advice, MemAdviseError};
 use tracing::instrument;
+
+thread_local! {
+    static SHARED_BUFFER: RefCell<Option<ConnectionBuffer>> = const { RefCell::new(None) };
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -68,8 +75,30 @@ impl ConnectionBuffer {
         Ok(Self { ptr, layout })
     }
 
+    pub fn len(&self) -> usize {
+        self.layout.size()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.layout.size() == 0
+    }
+
     pub fn as_slice_mut(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.layout.size()) }
+    }
+
+    pub fn with_thread_local<R>(
+        buffer_size: usize,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> Result<R, Error> {
+        SHARED_BUFFER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.as_ref().is_none_or(|buf| buf.len() < buffer_size) {
+                *slot = Some(Self::new(buffer_size)?);
+            }
+            let buf = slot.as_mut().expect("buffer was just initialized");
+            Ok(f(&mut buf.as_slice_mut()[..buffer_size]))
+        })
     }
 }
 
