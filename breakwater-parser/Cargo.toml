@@ -21,6 +21,9 @@ memchr.workspace = true
 shared_memory.workspace = true
 tracing.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 criterion.workspace = true
 pixelbomber.workspace = true

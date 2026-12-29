@@ -7,7 +7,7 @@ use tracing::{debug, info, instrument, warn};
 
 use crate::framebuffer::{MultiPixelSet, PixelColorBytes};
 
-use super::{FB_BYTES_PER_PIXEL, FrameBuffer};
+use super::{FB_BYTES_PER_PIXEL, FrameBuffer, advise_hugepages};
 
 // Width and height, both of type u16.
 const HEADER_SIZE: usize = 2 * std::mem::size_of::<u16>();
@@ -59,12 +59,10 @@ impl SharedMemoryFrameBuffer {
 
         debug!("Using plain (non shared memory) framebuffer");
 
-        let memory: Pin<Box<[UnsafeCell<u8>]>> = Pin::new(
-            (0..(bytes))
-                .map(|_| UnsafeCell::new(0u8))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        );
+        let mut vec = Vec::<UnsafeCell<u8>>::with_capacity(bytes);
+        advise_hugepages(vec.as_ptr().cast(), bytes);
+        vec.resize_with(bytes, || UnsafeCell::new(0u8));
+        let memory: Pin<Box<[UnsafeCell<u8>]>> = Pin::new(vec.into_boxed_slice());
         let buffer = unsafe {
             std::mem::transmute::<Pin<&[UnsafeCell<u8>]>, Pin<&'static [UnsafeCell<u8>]>>(
                 memory.as_ref(),
@@ -131,6 +129,7 @@ impl SharedMemoryFrameBuffer {
             target_size,
             "Shared memory loaded"
         );
+        advise_hugepages(shared_memory.as_ptr(), actual_size);
         let size_ptr = shared_memory.as_ptr() as *mut u16;
         unsafe {
             *size_ptr = width.try_into().context("Framebuffer width too high")?;

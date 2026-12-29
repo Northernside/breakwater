@@ -2,6 +2,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::FrameBuffer;
 
+use super::advise_hugepages;
+
 /// Number of low bits holding the RGB color; the rest hold the timestamp.
 pub const RGB_BITS: u32 = 24;
 pub const RGB_MASK: u64 = (1 << RGB_BITS) - 1;
@@ -22,8 +24,13 @@ pub struct TimeTrackingFrameBuffer {
 
 impl TimeTrackingFrameBuffer {
     pub fn new(width: usize, height: usize, epoch_ns_since_unix_epoch: u64) -> Self {
-        let mut buffer = Vec::with_capacity(width * height);
-        buffer.resize_with(width * height, TimeTrackingPixel::default);
+        let len = width * height;
+        let mut buffer = Vec::<TimeTrackingPixel>::with_capacity(len);
+        advise_hugepages(
+            buffer.as_ptr().cast(),
+            len * std::mem::size_of::<TimeTrackingPixel>(),
+        );
+        buffer.resize_with(len, TimeTrackingPixel::default);
 
         Self {
             width,

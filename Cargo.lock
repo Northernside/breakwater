@@ -873,6 +873,7 @@ dependencies = [
  "criterion",
  "fearless_simd",
  "fearless_simd_macros",
+ "libc",
  "memchr",
  "pixelbomber",
  "rstest",

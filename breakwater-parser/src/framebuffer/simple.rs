@@ -4,7 +4,7 @@ use tracing::debug;
 
 use crate::framebuffer::{MultiPixelSet, PixelColorBytes};
 
-use super::{FB_BYTES_PER_PIXEL, FrameBuffer};
+use super::{FB_BYTES_PER_PIXEL, FrameBuffer, advise_hugepages};
 
 pub struct SimpleFrameBuffer {
     width: usize,
@@ -14,8 +14,10 @@ pub struct SimpleFrameBuffer {
 
 impl SimpleFrameBuffer {
     pub fn new(width: usize, height: usize) -> Self {
-        let mut buffer = Vec::with_capacity(width * height);
-        buffer.resize_with(width * height, || 0);
+        let len = width * height;
+        let mut buffer = Vec::<u32>::with_capacity(len);
+        advise_hugepages(buffer.as_ptr().cast(), len * FB_BYTES_PER_PIXEL);
+        buffer.resize_with(len, || 0);
         Self {
             width,
             height,
