@@ -47,9 +47,9 @@ const ZERO: u8 = 0x80;
 struct ShufflePattern {
     /// Source byte for every output byte, see [`shuffle_patterns`] for the layout
     indices: [u8; 16],
-    /// Length of the `x y rrggbb` command after `PX ` (without the newline). 0 if the spaces
-    /// bitmask doesn't belong to one.
-    len: u8,
+    /// Length of `x y rrggbb` after `PX ` (without the newline), or negated length of `x y gg`
+    /// when the pattern window sees spaces from the next line. 0 otherwise.
+    len: i8,
 }
 
 static SHUFFLE_PATTERNS: [ShufflePattern; 1 << SPACES_BITMASK_BITS] = shuffle_patterns();
@@ -319,7 +319,7 @@ fn parse_lines<S: Simd, FB: FrameBuffer, const WITH_OFFSET: bool>(
 
             // `PX ` contains no newline, so the line is at least that long
             let line_len = newline - (start + 3);
-            let len = usize::from(len);
+            let len = isize::from(len) as usize;
             // The pattern fits `x y`, the line length tells the color format. Checking the length
             // also ensures the spaces that picked the pattern are part of this line.
             //
@@ -338,9 +338,8 @@ fn parse_lines<S: Simd, FB: FrameBuffer, const WITH_OFFSET: bool>(
                 fb.set(x as usize, y as usize, rgb | 0xff00_0000, current_ts);
             } else {
                 std::hint::cold_path();
-                if len != 0 && line_len + 4 == len {
-                    // `gg`, the first channel holds the gray value. Short gray lines like `1 2 ff`
-                    // see the next line's space in the pattern window and take the slow path.
+                if len != 0 && (line_len + 4 == len || line_len == len.wrapping_neg()) {
+                    // `gg`, the first channel holds the gray value
                     fb.set(
                         x as usize,
                         y as usize,
@@ -611,7 +610,7 @@ fearless_simd::kernel!(
 /// of `offsets` are added to x and y. `rgb` has the red channel in the lowest byte and a zero alpha
 /// byte.
 #[simd]
-fn simd_parse<S: Simd>(simd: S, buffer: *const u8, offsets: u32x4<S>) -> (u32, u32, u32, u8) {
+fn simd_parse<S: Simd>(simd: S, buffer: *const u8, offsets: u32x4<S>) -> (u32, u32, u32, i8) {
     // SAFETY: The caller guarantees `PARSER_LOOKAHEAD` readable bytes
     let chars = unsafe { &*(buffer as *const [u8; 32]) };
 
@@ -626,7 +625,7 @@ fn simd_parse<S: Simd>(simd: S, buffer: *const u8, offsets: u32x4<S>) -> (u32, u
 #[cfg(target_arch = "x86_64")]
 fearless_simd::kernel!(
     #[inline(always)]
-    fn simd_parse_avx2(avx2: Avx2, chars: &[u8; 32], offsets: __m128i) -> (u32, u32, u32, u8) {
+    fn simd_parse_avx2(avx2: Avx2, chars: &[u8; 32], offsets: __m128i) -> (u32, u32, u32, i8) {
         // SAFETY: `chars` is 32 bytes long
         let chars = unsafe { _mm256_loadu_si256(chars.as_ptr().cast()) };
 
@@ -674,7 +673,7 @@ fn simd_parse_portable<S: Simd>(
     simd: S,
     chars: &[u8; 32],
     offsets: u32x4<S>,
-) -> (u32, u32, u32, u8) {
+) -> (u32, u32, u32, i8) {
     let vector = u8x32::simd_from(simd, *chars);
     let spaces_bitmask = vector.simd_eq(u8x32::splat(simd, b' ')).to_bitmask() as u32;
 
@@ -738,10 +737,31 @@ const fn shuffle_patterns() -> [ShufflePattern; 1 << SPACES_BITMASK_BITS] {
                 i += 1;
             }
 
-            patterns[(1 << x_len) | (1 << (y_start + y_len))] = ShufflePattern {
+            let base_mask = (1 << x_len) | (1 << (y_start + y_len));
+            patterns[base_mask] = ShufflePattern {
                 indices,
-                len: (rgb_start + 6) as u8,
+                len: (rgb_start + 6) as i8,
             };
+
+            // Short `x y gg\n` lines see spaces from the next line in the window
+            let next_line_start = rgb_start + 3;
+            if next_line_start < SPACES_BITMASK_BITS as usize {
+                let mut gray_indices = indices;
+                gray_indices[2] = ZERO;
+                gray_indices[3] = ZERO;
+                gray_indices[4] = ZERO;
+                gray_indices[5] = ZERO;
+
+                let extra_bits = SPACES_BITMASK_BITS as usize - next_line_start;
+                let mut extra = 1;
+                while extra < (1 << extra_bits) {
+                    patterns[base_mask | (extra << next_line_start)] = ShufflePattern {
+                        indices: gray_indices,
+                        len: -((rgb_start + 2) as i8),
+                    };
+                    extra += 1;
+                }
+            }
             y_len += 1;
         }
         x_len += 1;
@@ -760,7 +780,7 @@ mod tests {
 
     /// Runs [`super::simd_parse`] on `input` padded to 32 bytes, and checks that the portable
     /// fallback agrees
-    fn simd_parse(input: &str, offsets: [u32; 4]) -> (u32, u32, u32, u8) {
+    fn simd_parse(input: &str, offsets: [u32; 4]) -> (u32, u32, u32, i8) {
         let mut buffer = input.as_bytes().to_vec();
         buffer.resize(32, 0);
         let level = Level::new();
@@ -794,12 +814,13 @@ mod tests {
     #[case("1234 5678 09afAF", 1234, 5678, 0x00af_af09, 16)]
     // Only the first 6 hex digits matter, the length tells the caller about the alpha channel
     #[case("1 2 abcdef42", 1, 2, 0x00ef_cdab, 10)]
+    #[case("1 2 ff\nPX 3 4", 1, 2, 0x0000_00ff, -6)]
     fn test_simd_parse(
         #[case] input: &str,
         #[case] expected_x: u32,
         #[case] expected_y: u32,
         #[case] expected_rgb: u32,
-        #[case] expected_len: u8,
+        #[case] expected_len: i8,
     ) {
         assert_eq!(
             simd_parse(input, [0; 4]),
@@ -842,8 +863,9 @@ mod tests {
     fn gray() {
         use std::sync::Arc;
 
-        // `1 2 ff` sees the space of the next `PX `, so it takes the slow path
-        let mut input = b"PX 1 2 ff\nPX 3 4 aabbcc\nPX 5 16 12\nPX 7 8 ab\n".to_vec();
+        let mut input =
+            b"PX 1 2 ff\nPX 3 4 aabbcc\nPX 5 16 12\nPX 7 8 ab\nPX 1 2 abc de\nPX 9 9 ff \n"
+                .to_vec();
         input.extend([0; PARSER_LOOKAHEAD]);
         let fb = Arc::new(SimpleFrameBuffer::new(20, 20));
         SimdParser::new(fb.clone()).parse(&input, &mut vec![]);
@@ -852,6 +874,7 @@ mod tests {
         assert_eq!(fb.get(3, 4), Some(0xffcc_bbaa));
         assert_eq!(fb.get(5, 16), Some(0xff12_1212));
         assert_eq!(fb.get(7, 8), Some(0xffab_abab));
+        assert_eq!(fb.get(9, 9), Some(0));
     }
 
     #[test]
